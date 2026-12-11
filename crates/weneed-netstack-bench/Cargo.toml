@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "weneed-netstack-bench"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+weneed-netstack-proto = { path = "../weneed-netstack-proto" }
+weneed-netstack-tokio = { path = "../weneed-netstack-tokio" }
+bytes = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+smoltcp = { version = "=0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-tcp-cubic", "socket-udp", "socket-icmp", "socket-raw", "iface-max-addr-count-4", "iface-max-route-count-4"] }
+
+[lints]
+workspace = true
