@@ -92,9 +92,9 @@ fn ts_opts(tsval: u32, tsecr: u32) -> Vec<u8> {
         .to_vec()
 }
 
-// P0-2: Slightly old ACK carries valid inbound payload; grossly bogus ACK is still rejected.
+// Slightly old ACK carries valid inbound payload; grossly bogus ACK is still rejected.
 #[test]
-fn p0_2_slightly_old_ack_delivers_payload_while_bogus_old_ack_rejected() {
+fn slightly_old_ack_delivers_payload_while_bogus_old_ack_rejected() {
     let mut w = SimWorld::connect(ShardConfig::default());
     w.b.send(&w.flow_b, Bytes::from(vec![0x11; 2_000]), w.now).expect("send");
     w.run_for(200);
@@ -119,10 +119,10 @@ fn p0_2_slightly_old_ack_delivers_payload_while_bogus_old_ack_rejected() {
     assert!(w.b.read(&w.flow_b, 64, w.now + 20).is_none(), "bogus 1 GiB old ACK must be rejected");
 }
 
-// P0-3: Closed flow after RTO give-up or LastAck has no timers (no 1000 Hz spin), and
+// Closed flow after RTO give-up or LastAck has no timers (no 1000 Hz spin), and
 // CloseWait/Closed app reads emit no window-update ACK or delayed ACK.
 #[test]
-fn p0_3_closed_flow_clears_all_timers_and_blocks_post_fin_window_updates() {
+fn closed_flow_clears_all_timers_and_blocks_post_fin_window_updates() {
     let mut w = SimWorld::connect(ShardConfig::default());
     w.run_for(50);
     w.a.send(&w.flow_a, Bytes::from_static(b"blackhole"), w.now).expect("send");
@@ -161,10 +161,10 @@ fn p0_3_closed_flow_clears_all_timers_and_blocks_post_fin_window_updates() {
     assert_eq!(w2.b.next_timer_deadline(), None);
 }
 
-// P1-1: Zero-window persist probes peek 1 byte without growing in_flight, dropping cwnd,
+// Zero-window persist probes peek 1 byte without growing in_flight, dropping cwnd,
 // triggering 180s RTO kill, or triggering 3-dupack fast retransmit; orphan FinWait1 aborts at 60s.
 #[test]
-fn p1_1_zero_window_persist_probes_without_rto_kill_and_orphan_fin_wait1_times_out() {
+fn zero_window_persist_probes_without_rto_kill_and_orphan_fin_wait1_times_out() {
     let mut w = SimWorld::connect(ShardConfig::default());
     w.run_for(100);
     let (snd0, rcv0) = w.a.flow_sequence_numbers(&w.flow_a).expect("seqs");
@@ -237,9 +237,9 @@ fn p1_1_zero_window_persist_probes_without_rto_kill_and_orphan_fin_wait1_times_o
     assert!(t <= w2.now + 65_000, "orphan timeout should fire around 60s, fired at {}", t - w2.now);
 }
 
-// P1-2: Retransmitted SYN-ACK preserves negotiated options (Win11 no-TS peer).
+// Retransmitted SYN-ACK preserves negotiated options (Win11 no-TS peer).
 #[test]
-fn p1_2_retransmitted_synack_preserves_negotiated_no_timestamp_options() {
+fn retransmitted_synack_preserves_negotiated_no_timestamp_options() {
     let mut server = NetstackShard::new(ShardConfig::default());
     let local = endpoint([10, 0, 2, 1], 443);
     let remote = endpoint([10, 0, 1, 1], 50_000);
@@ -265,9 +265,9 @@ fn p1_2_retransmitted_synack_preserves_negotiated_no_timestamp_options() {
     assert!(retx[0].has_ws && retx[0].has_sack_perm, "retransmitted SYN-ACK must keep negotiated WS/SACK");
 }
 
-// P1-3: SYN/SYN-ACK advertised MSS clamps to IPv4(40)/IPv6(60) & tcp_link_mtu; tiny PTB MTU never underflows.
+// SYN/SYN-ACK advertised MSS clamps to IPv4(40)/IPv6(60) & tcp_link_mtu; tiny PTB MTU never underflows.
 #[test]
-fn p1_3_syn_and_synack_clamp_mss_for_ipv4_ipv6_and_mtu() {
+fn syn_and_synack_clamp_mss_for_ipv4_ipv6_and_mtu() {
     let profile = TcpFingerprintProfile { mss: 1_460, ..TcpFingerprintProfile::default() };
 
     // IPv4 MTU 1280 -> advertised MSS = 1240
@@ -309,9 +309,9 @@ fn p1_3_syn_and_synack_clamp_mss_for_ipv4_ipv6_and_mtu() {
     assert_eq!(v6_client.effective_mss(&flow6), Some(1_220));
 }
 
-// P1-4: Half-closed states ACK retransmitted FIN/data, and FIN drops trailing OOO & frees OOO quota.
+// Half-closed states ACK retransmitted FIN/data, and FIN drops trailing OOO & frees OOO quota.
 #[test]
-fn p1_4_half_closed_acks_retransmitted_fin_and_fin_clears_ooo_quota() {
+fn half_closed_acks_retransmitted_fin_and_fin_clears_ooo_quota() {
     let mut w = SimWorld::connect(ShardConfig::default());
     w.run_for(50);
     let (snd, rcv) = w.b.flow_sequence_numbers(&w.flow_b).expect("seqs");
@@ -355,9 +355,9 @@ fn p1_4_half_closed_acks_retransmitted_fin_and_fin_clears_ooo_quota() {
     assert_eq!(last_ack_replies[0].ack, rcv.advance(6).0);
 }
 
-// P1-5a: PAWS poisoning, truncated 1-byte TCP option, SynOption::Other, fragment bounds & memory sync.
+// PAWS poisoning, truncated 1-byte TCP option, SynOption::Other, fragment bounds & memory sync.
 #[test]
-fn p1_5_paws_options_and_fragment_hardening() {
+fn paws_options_and_fragment_hardening() {
     // (a) PAWS recent_timestamp must not be poisoned by no-ACK or bogus-ACK segments.
     let mut w = SimWorld::connect(ShardConfig::default());
     w.run_for(50);
@@ -447,9 +447,9 @@ fn p1_5_paws_options_and_fragment_hardening() {
     assert_eq!(udp_shard.governor().used(), 0);
 }
 
-// P1-5b: ICMP PTB rejects mismatched family and non-zero fragment_offset, accepts valid offset 0.
+// ICMP PTB rejects mismatched family and non-zero fragment_offset, accepts valid offset 0.
 #[test]
-fn p1_5_icmp_ptb_family_and_fragment_offset_validation() {
+fn icmp_ptb_family_and_fragment_offset_validation() {
     let mut w_ptb = SimWorld::connect(ShardConfig::default());
     w_ptb.run_for(50);
     w_ptb.a.send(&w_ptb.flow_a, Bytes::from(vec![0x33; 1_400]), w_ptb.now).expect("send for ptb");
@@ -491,9 +491,9 @@ fn p1_5_icmp_ptb_family_and_fragment_offset_validation() {
     assert_eq!(w_ptb.a.effective_mss(&w_ptb.flow_a), Some(1_160));
 }
 
-// TUN-1 (proto): Transparent catch-all TCP listener and per-family wildcard TCP listeners.
+// Transparent catch-all TCP listener and per-family wildcard TCP listeners.
 #[test]
-fn tun_1_proto_transparent_and_wildcard_tcp_listeners() {
+fn proto_transparent_and_wildcard_tcp_listeners() {
     let profile = TcpFingerprintProfile::default();
     let mut shard = NetstackShard::new(ShardConfig::default());
     // Specific IP with port 0 is rejected.

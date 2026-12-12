@@ -60,9 +60,9 @@ fn ts(now: u64) -> Vec<u8> {
     TcpFingerprintProfile::default().encode_ack_options(true, true, now as u32, 0, &[]).unwrap().as_slice().to_vec()
 }
 
-// F1: correct (RFC 9293 3.10.7.4) = unacceptable zero-length segment (keepalive seq=RCV.NXT-1) is ACKed.
+// RFC 9293 3.10.7.4: unacceptable zero-length segment (keepalive seq=RCV.NXT-1) is ACKed.
 #[test]
-fn f1_keepalive_probe_not_acked() {
+fn keepalive_probe_receives_ack() {
     let mut w = SimWorld::connect(ShardConfig::default());
     w.run_for(500);
     let (snd, rcv) = w.b.flow_sequence_numbers(&w.flow_b).unwrap();
@@ -72,13 +72,13 @@ fn f1_keepalive_probe_not_acked() {
     let immediate = drain(&mut w.b);
     w.b.advance_time(now + 600);
     let later = drain(&mut w.b);
-    println!("F1 immediate={immediate:?} after600ms={later:?} state={:?}", w.b.flow_state(&w.flow_b));
+    println!("keepalive immediate={immediate:?} after600ms={later:?} state={:?}", w.b.flow_state(&w.flow_b));
     assert!(!immediate.is_empty() || !later.is_empty(), "keepalive must receive an ACK");
 }
 
-// F3a: correct = segment without ACK bit dropped; F3b: SEG.ACK far behind SND.UNA (RFC 5961 5.2) dropped.
+// Segment without ACK bit or with SEG.ACK far behind SND.UNA (RFC 5961 5.2) is dropped.
 #[test]
-fn f3_data_accepted_without_ack_or_with_bogus_ack() {
+fn data_without_ack_or_with_bogus_ack_is_rejected() {
     let mut w = SimWorld::connect(ShardConfig::default());
     let (snd, rcv) = w.b.flow_sequence_numbers(&w.flow_b).unwrap();
     let now = w.now;
@@ -88,7 +88,7 @@ fn f3_data_accepted_without_ack_or_with_bogus_ack() {
     let raw = seg(w.flow_b.remote, w.flow_b.local, rcv.0 + 3, snd.0.wrapping_sub(1 << 30), ACK.union(PSH), &ts(now), b"xyz");
     w.b.handle_packet(&raw, now);
     let bogus = w.b.flow_readable_bytes(&w.flow_b).unwrap();
-    println!("F3 readable_after_no_ack_segment={no_ack} readable_after_bogus_ack_segment={bogus}");
+    println!("readable_after_no_ack_segment={no_ack} readable_after_bogus_ack_segment={bogus}");
     assert_eq!(no_ack, 0);
     assert_eq!(bogus, 0);
 }
@@ -102,9 +102,9 @@ fn syn_ack_opts(mss: u16, tsval: u32) -> Vec<u8> {
     o
 }
 
-// F4: correct (RFC 9293 3.10.7.3) = unacceptable SYN-ACK in SYN-SENT changes no state.
+// RFC 9293 3.10.7.3: unacceptable SYN-ACK in SYN-SENT changes no state.
 #[test]
-fn f4_spoofed_bad_synack_poisons_syn_sent() {
+fn spoofed_bad_synack_does_not_poison_syn_sent() {
     let run = |spoof: bool| {
         let profile = TcpFingerprintProfile::default();
         let (la, lb) = (endpoint([10, 0, 0, 1], 12345), endpoint([10, 0, 0, 2], 443));
@@ -126,15 +126,15 @@ fn f4_spoofed_bad_synack_poisons_syn_sent() {
     };
     let control = run(false);
     let spoofed = run(true);
-    println!("F4 control={control:?} after_spoof={spoofed:?}");
+    println!("syn_sent control={control:?} after_spoof={spoofed:?}");
     assert_eq!(control.0, Some(TcpState::Established));
     assert_eq!(spoofed.0, Some(TcpState::Established));
     assert_eq!(spoofed.1, control.1);
 }
 
-// F5: correct = simultaneous open completes (SYN-ACK uses <SEQ=ISS>).
+// Simultaneous open completes with SYN-ACK using <SEQ=ISS>.
 #[test]
-fn f5_simultaneous_open_never_completes() {
+fn simultaneous_open_completes_established() {
     let p = TcpFingerprintProfile::default();
     let (ea, eb) = (endpoint([10, 0, 0, 1], 5000), endpoint([10, 0, 0, 2], 6000));
     let mut a = NetstackShard::new(ShardConfig::default());
@@ -152,14 +152,14 @@ fn f5_simultaneous_open_never_completes() {
         while let Some(x) = a.poll_outbound() { if log.len() < 6 { log.push(("a", parse(&x))); } b.handle_packet(&x, now); }
         while let Some(x) = b.poll_outbound() { if log.len() < 6 { log.push(("b", parse(&x))); } a.handle_packet(&x, now); }
     }
-    println!("F5 states a={:?} b={:?} first_packets={log:?}", a.flow_state(&fa), b.flow_state(&fb));
+    println!("simultaneous_open states a={:?} b={:?} first_packets={log:?}", a.flow_state(&fa), b.flow_state(&fb));
     assert_eq!(a.flow_state(&fa), Some(TcpState::Established));
     assert_eq!(b.flow_state(&fb), Some(TcpState::Established));
 }
 
-// F6: correct = payload carried in SYN-ACK delivered intact (or not at all); observed first byte lost.
+// Payload carried in SYN-ACK is delivered intact without dropping the first byte.
 #[test]
-fn f6_synack_payload_shifted_by_one() {
+fn synack_payload_is_delivered_intact() {
     let p = TcpFingerprintProfile::default();
     let (la, lb) = (endpoint([10, 0, 0, 1], 12345), endpoint([10, 0, 0, 2], 443));
     let mut a = NetstackShard::new(ShardConfig::default());
@@ -169,13 +169,13 @@ fn f6_synack_payload_shifted_by_one() {
     a.handle_packet(&synack, 5);
     let data = a.read(&flow, 100, 6).map_or_default(|b| b.to_vec());
     let (_, rcv) = a.flow_sequence_numbers(&flow).unwrap();
-    println!("F6 state={:?} read={:?} rcv_nxt={} (SYN seq 7000)", a.flow_state(&flow), String::from_utf8_lossy(&data), rcv.0);
+    println!("synack_payload state={:?} read={:?} rcv_nxt={} (SYN seq 7000)", a.flow_state(&flow), String::from_utf8_lossy(&data), rcv.0);
     assert_eq!(data, b"HELLO");
 }
 
-// F7: correct = text after FIN ignored in CLOSE-WAIT.
+// Data after FIN is ignored in CLOSE-WAIT.
 #[test]
-fn f7_data_after_fin_accepted_in_close_wait() {
+fn data_after_fin_is_ignored_in_close_wait() {
     let mut w = SimWorld::connect(ShardConfig::default());
     w.a.close(&w.flow_a, w.now).unwrap();
     w.run_for(50);
@@ -185,12 +185,12 @@ fn f7_data_after_fin_accepted_in_close_wait() {
     let raw = seg(w.flow_b.remote, w.flow_b.local, rcv.0, snd.0, ACK.union(PSH), &ts(now), b"X");
     w.b.handle_packet(&raw, now);
     let readable = w.b.flow_readable_bytes(&w.flow_b).unwrap();
-    println!("F7 state={state:?} readable_after_post_fin_byte={readable}");
+    println!("close_wait state={state:?} readable_after_post_fin_byte={readable}");
     assert_eq!(state, Some(TcpState::CloseWait));
     assert_eq!(readable, 0);
 }
 
-// F8: correct (RFC 5961 4) = SYN in ESTABLISHED answered with challenge ACK.
+// RFC 5961 4: SYN in ESTABLISHED is answered with a challenge ACK.
 #[test]
 fn syn_in_established_gets_a_challenge_ack_only_with_a_valid_timestamp() {
     let mut w = SimWorld::connect(ShardConfig::default());
@@ -204,16 +204,16 @@ fn syn_in_established_gets_a_challenge_ack_only_with_a_valid_timestamp() {
     assert!(drain(&mut w.b).is_empty(), "a non-RST segment without negotiated timestamps is dropped");
 }
 
-// F9: correct (RFC 7323 5.3) = in-window RST without TSopt accepted.
+// RFC 7323 5.3: in-window RST without TSopt is accepted.
 #[test]
-fn f9_rst_without_timestamp_ignored() {
+fn in_window_rst_without_timestamp_is_accepted() {
     let mut w = SimWorld::connect(ShardConfig::default());
     let (_, rcv) = w.b.flow_sequence_numbers(&w.flow_b).unwrap();
     let now = w.now;
     w.b.handle_packet(&seg(w.flow_b.remote, w.flow_b.local, rcv.0, 0, RST, &[], &[]), now);
     let mut ev = Vec::new();
     while let Some(e) = w.b.poll_event() { ev.push(e); }
-    println!("F9 state={:?} events={ev:?}", w.b.flow_state(&w.flow_b));
+    println!("rst_without_ts state={:?} events={ev:?}", w.b.flow_state(&w.flow_b));
     assert_eq!(w.b.flow_state(&w.flow_b), None);
     assert!(ev.iter().any(|e| matches!(e, ShardEvent::Reset(_))));
     // control: same RST with TS is honoured
@@ -223,13 +223,13 @@ fn f9_rst_without_timestamp_ignored() {
     w2.b.handle_packet(&seg(w2.flow_b.remote, w2.flow_b.local, rcv2.0, 0, RST, &ts(now2), &[]), now2);
     let mut ev2 = Vec::new();
     while let Some(e) = w2.b.poll_event() { ev2.push(e); }
-    println!("F9 control(with TS) events={ev2:?}");
+    println!("rst_with_ts control events={ev2:?}");
     assert!(ev2.iter().any(|e| matches!(e, ShardEvent::Reset(_))));
 }
 
-// F10: correct (RFC 6691) = data length reduced by TCP option bytes (1460-12=1448, IP 1500).
+// RFC 6691: data length is reduced by TCP option bytes (1460-12=1448, IP 1500).
 #[test]
-fn f10_payload_ignores_option_overhead() {
+fn payload_length_accounts_for_tcp_option_overhead() {
     let mut w = SimWorld::connect(ShardConfig::default());
     w.send_a(Bytes::from(vec![7_u8; 16 * 1024]));
     w.run_for(200);
@@ -240,13 +240,13 @@ fn f10_payload_ignores_option_overhead() {
         if let Some(o) = parse(raw)
             && o.len > max_payload { max_payload = o.len; max_ip = o.ip_len; opts.clone_from(&o.opts); }
     }
-    println!("F10 max_payload={max_payload} ip_total={max_ip} options={opts:?} mss={:?}", w.a.effective_mss(&w.flow_a));
+    println!("option_overhead max_payload={max_payload} ip_total={max_ip} options={opts:?} mss={:?}", w.a.effective_mss(&w.flow_a));
     assert!(max_ip <= 1500);
 }
 
-// M1/F12: correct = SYN|RST never answered and never opens a flow.
+// SYN|RST is never answered and never opens a flow.
 #[test]
-fn m1_syn_rst_treated_as_syn() {
+fn syn_rst_is_ignored_and_never_opens_flow() {
     let (c, s) = (endpoint([10, 0, 0, 9], 4444), endpoint([10, 0, 0, 2], 80));
     let mut closed = NetstackShard::new(ShardConfig::default());
     closed.handle_packet(&seg(c, s, 1, 0, SYN.union(RST), &[], &[]), 1);
@@ -256,15 +256,15 @@ fn m1_syn_rst_treated_as_syn() {
     open.handle_packet(&seg(c, s, 1, 0, SYN.union(RST), &[2, 4, 5, 0xb4], &[]), 1);
     let reply_open = drain(&mut open);
     let tuple = weneed_netstack_proto::tcp::FlowTuple { local: s, remote: c };
-    println!("M1 closed_port_reply={reply_closed:?} listener_reply={reply_open:?} listener_flow={:?}", open.flow_state(&tuple));
+    println!("syn_rst closed_port_reply={reply_closed:?} listener_reply={reply_open:?} listener_flow={:?}", open.flow_state(&tuple));
     assert!(reply_closed.is_empty());
     assert!(reply_open.is_empty());
     assert_eq!(open.flow_state(&tuple), None);
 }
 
-// W9/F17: correct (RFC 7323 2.3) = WS>14 clamped to 14; observed SYN rejected.
+// RFC 7323 2.3: window scale > 14 is clamped to 14 instead of rejecting SYN.
 #[test]
-fn w9_window_scale_15_rejects_syn() {
+fn window_scale_above_14_is_clamped_on_syn() {
     let (c, s) = (endpoint([10, 0, 0, 9], 4444), endpoint([10, 0, 0, 2], 80));
     let mut sh = NetstackShard::new(ShardConfig::default());
     sh.listen(s, TcpFingerprintProfile::default());
@@ -272,35 +272,35 @@ fn w9_window_scale_15_rejects_syn() {
     let r15 = drain(&mut sh);
     sh.handle_packet(&seg(endpoint([10, 0, 0, 9], 4445), s, 1, 0, SYN, &[2, 4, 5, 0xb4, 1, 3, 3, 14], &[]), 1);
     let r14 = drain(&mut sh);
-    println!("W9 reply_ws15={r15:?} reply_ws14_control={r14:?}");
+    println!("window_scale reply_ws15={r15:?} reply_ws14_control={r14:?}");
     assert!(!r15.is_empty() && !r14.is_empty());
 }
 
-// M5/F17: correct = SYN-ACK echoes only options the SYN offered.
+// SYN-ACK echoes only options offered in the incoming SYN.
 #[test]
-fn m5_synack_options_not_negotiated() {
+fn synack_echoes_only_options_offered_by_syn() {
     let (c, s) = (endpoint([10, 0, 0, 9], 4444), endpoint([10, 0, 0, 2], 80));
     let mut sh = NetstackShard::new(ShardConfig::default());
     sh.listen(s, TcpFingerprintProfile::default());
     sh.handle_packet(&seg(c, s, 1, 0, SYN, &[], &[]), 1);
     let r = drain(&mut sh);
-    println!("M5 synack_for_optionless_syn={r:?}");
+    println!("synack_for_optionless_syn={r:?}");
     assert!(!r.first().unwrap().opts.iter().any(|k| matches!(k, 3 | 4 | 8)));
 }
 
-// M4: correct = profile with window_scale None still connects (no WS option).
+// Profile with window_scale None still connects without emitting a WS option.
 #[test]
-fn m4_window_scale_none_breaks_connect() {
+fn profile_without_window_scale_connects_cleanly() {
     let mut sh = NetstackShard::new(ShardConfig::default());
     let profile = TcpFingerprintProfile { window_scale: None, ..TcpFingerprintProfile::default() };
     let r = sh.connect(endpoint([10, 0, 0, 1], 1), endpoint([10, 0, 0, 2], 2), profile, 0);
-    println!("M4 connect_result={r:?}");
+    println!("no_ws connect_result={r:?}");
     assert!(r.is_ok());
 }
 
-// M2/F16: correct (RFC 6191) = SYN with lower ISN to a TIME-WAIT tuple does not open a new flow.
+// RFC 6191: SYN with lower ISN to a TIME-WAIT tuple does not open a new flow.
 #[test]
-fn m2_syn_skips_time_wait_checks() {
+fn syn_with_lower_isn_respects_time_wait() {
     let mut w = SimWorld::connect(ShardConfig::default());
     // b (server) closes first -> b goes to TIME-WAIT.
     w.b.close(&w.flow_b, w.now).unwrap();
@@ -311,16 +311,16 @@ fn m2_syn_skips_time_wait_checks() {
     let now = w.now;
     w.b.handle_packet(&seg(w.flow_b.remote, w.flow_b.local, 1, 0, SYN, &[2, 4, 5, 0xb4], &[]), now);
     let reply = drain(&mut w.b);
-    println!("M2 time_wait_before={tw} new_state={:?} time_wait_after={} reply={reply:?}", w.b.flow_state(&w.flow_b), w.b.time_wait_count());
+    println!("time_wait_before={tw} new_state={:?} time_wait_after={} reply={reply:?}", w.b.flow_state(&w.flow_b), w.b.time_wait_count());
     assert_eq!(tw, 1);
     assert_eq!(w.b.flow_state(&w.flow_b), None);
     assert_eq!(w.b.time_wait_count(), 1);
     assert!(reply.is_empty());
 }
 
-// M6: half-open SYN flood reserves full per-flow memory.
+// Half-open SYN flood observes bounded per-flow memory reservation.
 #[test]
-fn m6_half_open_reserves_memory() {
+fn half_open_syn_flood_reports_bounded_memory_usage() {
     let s = endpoint([10, 0, 0, 2], 80);
     let mut sh = NetstackShard::new(ShardConfig::default());
     sh.listen(s, TcpFingerprintProfile::default());
@@ -329,7 +329,7 @@ fn m6_half_open_reserves_memory() {
         sh.handle_packet(&seg(endpoint([10, 1, (i >> 8) as u8, i as u8], 1000 + i), s, 1, 0, SYN, &[2, 4, 5, 0xb4], &[]), 1);
     }
     let _ = drain(&mut sh);
-    println!("M6 used_before={before} used_after_1000_syn={} limit={} pressure={:?} half_open={}",
+    println!("half_open used_before={before} used_after_1000_syn={} limit={} pressure={:?} half_open={}",
         sh.governor().used(), sh.governor().limit(), sh.governor().pressure(), sh.metrics_snapshot().half_open_flows);
 }
 

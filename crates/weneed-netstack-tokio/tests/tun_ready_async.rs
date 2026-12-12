@@ -73,9 +73,9 @@ impl PacketDevice for EintrDevice {
     }
 }
 
-// P0-6: Purging queued TCP packets on abort/release must not drift UDP/ICMP device_datagram_lease.
+// Purging queued TCP packets on abort/release must not drift UDP/ICMP device_datagram_lease.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn p0_6_tcp_queue_purge_does_not_drift_udp_memory_lease() {
+async fn tcp_queue_purge_does_not_drift_udp_memory_lease() {
     let (mut left, right) = MemoryPacketDevice::channels(1);
     let tx_blocked = Arc::new(AtomicBool::new(false));
     let tx_notify = Arc::new(Notify::new());
@@ -138,9 +138,9 @@ async fn p0_6_tcp_queue_purge_does_not_drift_udp_memory_lease() {
     b.shutdown().await;
 }
 
-// P1-6a: Shutdown during SynSent defers FIN until handshake completes instead of leaking Established flow.
+// Shutdown during SynSent defers FIN until handshake completes instead of leaking Established flow.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn p1_6_shutdown_in_syn_sent_closes_cleanly_without_leaking_flow() {
+async fn shutdown_in_syn_sent_closes_cleanly_without_leaking_flow() {
     let (mut left, right) = MemoryPacketDevice::channels(1);
     let tx_blocked = Arc::new(AtomicBool::new(true));
     let tx_notify = Arc::new(Notify::new());
@@ -197,9 +197,9 @@ async fn p1_6_shutdown_in_syn_sent_closes_cleanly_without_leaking_flow() {
     b.shutdown().await;
 }
 
-// P1-6b: Dual-stack wildcard UDP and ICMP isolate IPv4 vs IPv6 bindings.
+// Dual-stack wildcard UDP and ICMP isolate IPv4 vs IPv6 bindings.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn p1_6_dual_stack_wildcard_udp_and_icmp_isolate_families() {
+async fn dual_stack_wildcard_udp_and_icmp_isolate_families() {
     let (left, right) = MemoryPacketDevice::channels(1);
     let mut a = ShardedNetstack::from_devices(local_config(), left).expect("a");
     let mut b = ShardedNetstack::from_devices(local_config(), right).expect("b");
@@ -245,9 +245,9 @@ async fn p1_6_dual_stack_wildcard_udp_and_icmp_isolate_families() {
     b.shutdown().await;
 }
 
-// P1-6c: Worker exit closes unconsumed Listen / UdpBind / IcmpBind channels promptly.
+// Worker exit closes unconsumed Listen / UdpBind / IcmpBind channels promptly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn p1_6_worker_exit_closes_unconsumed_bind_and_listen_channels() {
+async fn worker_exit_closes_unconsumed_bind_and_listen_channels() {
     let (left, _right) = MemoryPacketDevice::channels(1);
     let mut stack = ShardedNetstack::from_devices(local_config(), left).expect("stack");
     let listener = stack.listen_transparent(TcpFingerprintProfile::default()).expect("transparent tcp");
@@ -268,9 +268,9 @@ async fn p1_6_worker_exit_closes_unconsumed_bind_and_listen_channels() {
     assert_eq!(icmp_err.kind(), ErrorKind::BrokenPipe);
 }
 
-// P1-6d: Rapid 4-tuple reuse preserves unread tail bytes and clean EOF on the previous stream.
+// Rapid 4-tuple reuse preserves unread tail bytes and clean EOF on the previous stream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn p1_6_rapid_tuple_reuse_preserves_old_stream_tail_and_clean_eof() {
+async fn rapid_tuple_reuse_preserves_old_stream_tail_and_clean_eof() {
     let (left, right) = MemoryPacketDevice::channels(1);
     let mut a = ShardedNetstack::from_devices(local_config(), left).expect("a");
     let mut b = ShardedNetstack::from_devices(local_config(), right).expect("b");
@@ -400,10 +400,10 @@ async fn old_stream_drop_during_a_new_passive_handshake_preserves_the_new_reader
     server.shutdown().await;
 }
 
-// P1-6e: Sub-mobile budget (strictly `< mobile()`) still applies mobile write_segment_hint and
+// Sub-mobile budget (strictly `< mobile()`) still applies mobile write_segment_hint and
 // recovers from tight-budget stalls without lost wakeups across shards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn p1_6_tight_sub_mobile_budget_wakes_and_completes_without_lost_wakeup() {
+async fn tight_sub_mobile_budget_wakes_and_completes_without_lost_wakeup() {
     let (left, right) = MemoryPacketDevice::channels(2);
     let tight = NetstackBudgetConfig {
         max_total_memory_bytes: 512 * 1024,
@@ -450,9 +450,9 @@ async fn p1_6_tight_sub_mobile_budget_wakes_and_completes_without_lost_wakeup() 
     b.shutdown().await;
 }
 
-// TUN-1: Transparent catch-all TCP listener & dual-stack wildcard TCP listener on ShardedNetstack.
+// Transparent catch-all TCP listener & dual-stack wildcard TCP listener on ShardedNetstack.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tun_1_transparent_and_wildcard_tcp_listen_preserve_original_destination() {
+async fn transparent_and_wildcard_tcp_listen_preserve_original_destination() {
     let (left, right) = MemoryPacketDevice::channels(2);
     let mut client = ShardedNetstack::from_devices(local_config(), left).expect("client");
     let mut proxy = ShardedNetstack::from_devices(local_config(), right).expect("proxy");
@@ -513,10 +513,10 @@ async fn tun_1_transparent_and_wildcard_tcp_listen_preserve_original_destination
     proxy.shutdown().await;
 }
 
-// TUN-2: Transparent catch-all UDP NAT capture returning (payload, src, dst) and replying via send_udp_from / send_from,
+// Transparent catch-all UDP NAT capture returning (payload, src, dst) and replying via send_udp_from / send_from,
 // plus address-family, unspecified-address, and device-MTU validation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tun_2_transparent_udp_nat_round_trip_and_validation() {
+async fn transparent_udp_nat_round_trip_and_validation() {
     let (mut left, mut right) = MemoryPacketDevice::channels(1);
     let mtu_left = GateDevice {
         inner: left.pop().expect("left"),
@@ -639,9 +639,9 @@ async fn transparent_udp_replies_to_identical_flows_on_their_ingress_netifs() {
     proxy.shutdown().await;
 }
 
-// TUN-3a: EINTR (ErrorKind::Interrupted) on recv_batch and send_batch retries without killing worker.
+// EINTR (ErrorKind::Interrupted) on recv_batch and send_batch retries without killing worker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tun_3_eintr_on_device_io_retries_without_killing_worker() {
+async fn eintr_on_device_io_retries_without_killing_worker() {
     let (mut left, right) = MemoryPacketDevice::channels(1);
     let rx_eintr = Arc::new(AtomicUsize::new(12));
     let tx_eintr = Arc::new(AtomicUsize::new(12));
@@ -675,10 +675,10 @@ async fn tun_3_eintr_on_device_io_retries_without_killing_worker() {
     b.shutdown().await;
 }
 
-// TUN-3b: Small initial receive window (< 32 KiB, e.g. 8 KiB mobile window) flushes Consume
+// Small initial receive window (< 32 KiB, e.g. 8 KiB mobile window) flushes Consume
 // immediately after reading a frame, preventing zero-window stall before next read call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tun_3_small_initial_receive_window_flushes_consume_without_zero_window_stall() {
+async fn small_initial_receive_window_flushes_consume_without_zero_window_stall() {
     let (left, right) = MemoryPacketDevice::channels(1);
     let small_budget = NetstackBudgetConfig {
         per_flow_initial_rx_bytes: 8 * 1024,

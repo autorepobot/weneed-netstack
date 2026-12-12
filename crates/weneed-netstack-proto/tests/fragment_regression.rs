@@ -23,10 +23,9 @@ fn v4(r: &mut FragmentReassembler, id: u16, off: usize, more: bool, len: usize, 
     r.ingest(&p, now)
 }
 
-// W1: correct = empty non-final fragments dropped as malformed.
-// Observed: accepted and stored while buffered_bytes stays 0 (cap bypass).
+// Empty non-final fragments are dropped as malformed instead of bypassing the byte cap.
 #[test]
-fn w1_zero_length_fragments_bypass_byte_cap() {
+fn zero_length_non_final_fragments_are_dropped() {
     let mut r = FragmentReassembler::new(FragmentReassemblyConfig { max_total_bytes: 8, max_entries: 1, ..Default::default() });
     let mut accepted = 0usize;
     for off in (0..65_536).step_by(8) {
@@ -34,20 +33,20 @@ fn w1_zero_length_fragments_bypass_byte_cap() {
             accepted += 1;
         }
     }
-    println!("W1 accepted_empty_fragments={accepted} buffered_bytes={} stats={:?}", r.buffered_bytes(), r.stats());
+    println!("accepted_empty_fragments={accepted} buffered_bytes={} stats={:?}", r.buffered_bytes(), r.stats());
     assert_eq!(accepted, 0);
     assert_eq!(r.buffered_bytes(), 0);
     assert_eq!(r.stats().malformed_dropped, 8192);
 }
 
-// W2: correct (RFC 5722) = C overlaps A on [8,16) => whole datagram discarded.
+// RFC 5722: overlapping fragment C on [8,16) drops the whole datagram even after an empty fragment.
 #[test]
-fn w2_empty_fragment_masks_real_overlap() {
+fn empty_fragment_does_not_mask_real_overlap() {
     let mut r = FragmentReassembler::new(FragmentReassemblyConfig::default());
     assert!(matches!(v6(&mut r, 0, true, 16, 0), Some(None)));
     let b = v6(&mut r, 8, true, 0, 0);
     let c = v6(&mut r, 8, true, 16, 0);
-    println!("W2 B={:?} C={:?} stats={:?}", b.as_ref().map(Option::is_some), c.as_ref().map(Option::is_some), r.stats());
+    println!("overlap B={:?} C={:?} stats={:?}", b.as_ref().map(Option::is_some), c.as_ref().map(Option::is_some), r.stats());
     assert!(c.is_none(), "overlapping C must drop the datagram");
     assert_eq!(r.stats().overlap_dropped, 1);
     // control: same overlap without the empty fragment is detected
@@ -57,44 +56,44 @@ fn w2_empty_fragment_masks_real_overlap() {
     assert_eq!(ctl.stats().overlap_dropped, 1);
 }
 
-// W3: correct = second, smaller final length conflicting with stored data => drop.
+// Conflicting smaller final length drops the datagram as malformed.
 #[test]
-fn w3_conflicting_last_fragment_shrinks_total() {
+fn conflicting_last_fragment_is_rejected() {
     let mut r = FragmentReassembler::new(FragmentReassemblyConfig::default());
     assert!(matches!(v4(&mut r, 3, 0, true, 8, 0), Some(None)));
     assert!(matches!(v4(&mut r, 3, 24, false, 8, 0), Some(None)));
     let c = v4(&mut r, 3, 8, false, 8, 0);
     let d = v4(&mut r, 3, 16, true, 8, 0);
-    println!("W3 C={:?} D={:?} stats={:?}", c.as_ref().map(Option::is_some), d.as_ref().map(Option::is_some), r.stats());
+    println!("conflicting_terminal C={:?} D={:?} stats={:?}", c.as_ref().map(Option::is_some), d.as_ref().map(Option::is_some), r.stats());
     assert!(c.is_none(), "conflicting terminal must be rejected");
     assert!(r.stats().malformed_dropped >= 1);
 }
 
-// W4: correct = IPv4 reassembled payload <= 65535 - 20.
+// IPv4 reassembled payload exceeding 65535 - 20 is rejected.
 #[test]
-fn w4_ipv4_reassembly_exceeds_total_length_limit() {
+fn ipv4_reassembly_above_total_length_limit_is_rejected() {
     let mut r = FragmentReassembler::new(FragmentReassemblyConfig::default());
     assert!(matches!(v4(&mut r, 9, 0, true, 65_512, 0), Some(None)));
     let done = v4(&mut r, 9, 65_512, false, 23, 0);
     let len = done.flatten().map(|v| v.len());
-    println!("W4 reassembled_payload_len={len:?} (+20 header => {:?})", len.map(|l| l + 20));
+    println!("reassembled_payload_len={len:?} (+20 header => {:?})", len.map(|l| l + 20));
     assert_eq!(len, None);
     assert!(r.stats().malformed_dropped >= 1);
 }
 
-// W5: exact duplicate drops whole datagram (robustness; Linux keeps it).
+// Exact duplicate fragment is tolerated without discarding the datagram.
 #[test]
-fn w5_exact_duplicate_discards_datagram() {
+fn exact_duplicate_fragment_does_not_discard_datagram() {
     let mut r = FragmentReassembler::new(FragmentReassemblyConfig::default());
     assert!(matches!(v4(&mut r, 5, 0, true, 8, 0), Some(None)));
     let dup = v4(&mut r, 5, 0, true, 8, 0);
     let last = v4(&mut r, 5, 8, false, 8, 0);
-    println!("W5 dup={:?} last={:?}", dup.as_ref().map(Option::is_some), last.as_ref().map(Option::is_some));
+    println!("duplicate dup={:?} last={:?}", dup.as_ref().map(Option::is_some), last.as_ref().map(Option::is_some));
     assert!(matches!(dup, Some(None)));
     assert!(matches!(last, Some(Some(_))));
 }
 
-// W6: timer refreshed by every fragment; RFC 8200: measured from first fragment.
+// IPv4 reassembly timeout is refreshed by subsequent fragments.
 #[test]
 fn reassembly_timeout_refreshed_by_trickle() {
     let mut r = FragmentReassembler::new(FragmentReassemblyConfig { timeout_ms: 100, ..Default::default() });
@@ -104,20 +103,20 @@ fn reassembly_timeout_refreshed_by_trickle() {
         let _ = v4(&mut r, 6, 16 + 8 * i, true, 8, t);
     }
     r.expire(400);
-    println!("W6 timeouts={} buffered={}", r.stats().timeouts, r.buffered_bytes());
+    println!("trickle timeouts={} buffered={}", r.stats().timeouts, r.buffered_bytes());
     assert_eq!(r.stats().timeouts, 0);
 }
 
-// W7: IPv6 Destination Options before UDP is not walked.
+// IPv6 Destination Options extension header before UDP is walked.
 #[test]
-fn w7_ipv6_extension_header_not_walked() {
+fn ipv6_destination_options_header_before_udp_is_walked() {
     let mut raw = vec![0x60, 0, 0, 0, 0, 16, 60, 64];
     raw.extend_from_slice(&S6);
     raw.extend_from_slice(&D6);
     raw.extend_from_slice(&[17, 0, 1, 4, 0, 0, 0, 0]); // DestOpts, PadN
     raw.extend_from_slice(&[0x30, 0x39, 0x00, 0x35, 0, 8, 0, 0]); // UDP
     let p = IpPacket::parse(&raw).unwrap();
-    println!("W7 protocol={} payload_len={}", p.header.protocol, p.payload.len());
+    println!("ipv6_dest_opts protocol={} payload_len={}", p.header.protocol, p.payload.len());
     assert_eq!(p.header.protocol, 17);
 }
 
