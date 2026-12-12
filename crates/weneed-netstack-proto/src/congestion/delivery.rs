@@ -24,7 +24,10 @@ pub struct DeliveryRateEstimator {
     delivered_time_ms: u64,
     flight_started: bool,
     is_app_limited: bool,
-    estimated_rate: Option<u64>,
+    // A positive delivery always produces a sample (interval >= 1). The
+    // saturating delivered count therefore already distinguishes an absent
+    // estimate from a real zero-byte/s estimate, even across idle restarts.
+    estimated_rate: u64,
 }
 impl DeliveryRateEstimator {
     pub(crate) fn start_flight(&mut self, sent_time_ms: u64) -> SentSegmentMeta {
@@ -46,7 +49,9 @@ impl DeliveryRateEstimator {
     #[must_use]
     pub const fn delivered_bytes(&self) -> u64 { self.delivered_bytes }
     #[must_use]
-    pub const fn estimated_rate_bytes_per_second(&self) -> Option<u64> { self.estimated_rate }
+    pub const fn estimated_rate_bytes_per_second(&self) -> Option<u64> {
+        if self.delivered_bytes == 0 { None } else { Some(self.estimated_rate) }
+    }
     pub fn mark_app_limited(&mut self) { self.is_app_limited = true; }
     pub fn clear_app_limited(&mut self) { self.is_app_limited = false; }
 
@@ -55,14 +60,15 @@ impl DeliveryRateEstimator {
             .max(ack_time.saturating_sub(sent.sent_time_ms)).max(1);
         if newly_acked == 0 {
             return RateSample { delivered: 0, interval, rtt, is_app_limited: sent.is_app_limited,
-                pacing_rate: pacing_rate.or(self.estimated_rate) };
+                pacing_rate: pacing_rate.or(self.estimated_rate_bytes_per_second()) };
         }
         self.delivered_bytes = self.delivered_bytes.saturating_add(newly_acked as u64);
         let delivered = self.delivered_bytes.saturating_sub(sent.delivered_bytes);
         self.delivered_time_ms = ack_time;
         if !sent.is_app_limited { self.is_app_limited = false; }
-        let rate = super::mul_div_u64(delivered, 1_000, interval);
-        if rate.is_some_and(|candidate| self.estimated_rate.is_none_or(|old| candidate >= old || !sent.is_app_limited)) {
+        if let Some(rate) = super::mul_div_u64(delivered, 1_000, interval)
+            && (!sent.is_app_limited || rate >= self.estimated_rate)
+        {
             self.estimated_rate = rate;
         }
         RateSample {
@@ -70,7 +76,7 @@ impl DeliveryRateEstimator {
             interval,
             rtt,
             is_app_limited: sent.is_app_limited,
-            pacing_rate: pacing_rate.or(self.estimated_rate),
+            pacing_rate: pacing_rate.or(self.estimated_rate_bytes_per_second()),
         }
     }
 }
@@ -104,6 +110,45 @@ mod tests {
 #[cfg(test)]
 mod delivery_rate_tests {
     use super::*;
+
+    #[test]
+    fn a_zero_rate_sample_is_distinct_from_no_delivery() {
+        let mut estimator = DeliveryRateEstimator::default();
+        let sent = estimator.start_flight(0);
+        assert_eq!(estimator.estimated_rate_bytes_per_second(), None);
+        assert_eq!(estimator.on_ack(sent, 1, 1, 0, None).pacing_rate, None);
+        estimator.mark_app_limited();
+        let limited = estimator.snapshot(1);
+        assert_eq!(estimator.on_ack(limited, 2_000, 1_999, 1, None).pacing_rate, Some(0));
+        let next = estimator.start_flight(3_000);
+        assert_eq!(estimator.on_ack(next, 3_000, 0, 0, Some(17)).pacing_rate, Some(17));
+        assert_eq!(estimator.estimated_rate_bytes_per_second(), Some(0));
+        assert_eq!(estimator.on_ack(next, 3_000, 0, 1, None).pacing_rate, Some(1_000));
+    }
+
+    #[test]
+    #[ignore = "release-only state and mixed delivery trace benchmark"]
+    fn delivery_cost() {
+        let mut estimator = DeliveryRateEstimator::default();
+        let mut trace = 0_u64;
+        let started = std::time::Instant::now();
+        for i in 0..20_000_000_u64 {
+            let sent = if i % 250 == 0 {
+                estimator.start_flight(i)
+            } else {
+                if i % 7 == 0 { estimator.mark_app_limited(); }
+                else { estimator.clear_app_limited(); }
+                estimator.snapshot(i)
+            };
+            let bytes = if i % 17 == 0 { 0 } else { 1200 };
+            let delay = 10 + i % 11;
+            let sample = std::hint::black_box(estimator.on_ack(sent, i + delay, delay, bytes, None));
+            trace = trace.rotate_left(7) ^ sample.pacing_rate.unwrap_or(u64::MAX)
+                ^ sample.delivered ^ sample.interval ^ u64::from(sample.is_app_limited);
+        }
+        println!("NET_COST,{},{},{},{},{}", size_of::<DeliveryRateEstimator>(),
+            size_of::<crate::tcp::TcpFlow>(), size_of::<SentSegmentMeta>(), trace, started.elapsed().as_nanos());
+    }
 
     #[test]
     fn duplicate_ack_from_an_old_snapshot_preserves_delivery_epoch_and_estimate() {

@@ -3914,7 +3914,9 @@ mod scatter_send_parts_tests {
         #[cfg(target_pointer_width = "64")]
         {
             assert_eq!(std::mem::size_of::<NetstackShard>(), 1824);
-            assert_eq!(std::mem::size_of::<TcpFlow>(), 960);
+            // DeliveryRateEstimator reuses the delivered counter for validity.
+            assert_eq!(std::mem::size_of::<crate::congestion::DeliveryRateEstimator>(), 32);
+            assert_eq!(std::mem::size_of::<TcpFlow>(), 952);
         }
         assert!(std::mem::size_of::<DeferredPacket>() <= 80);
     }
