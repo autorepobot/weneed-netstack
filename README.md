@@ -85,5 +85,5 @@ Official support for new platforms in this repository requires the following:\
     <img align="right" width="141" height="40" alt="fedora-copr-icon" src="https://github.com/user-attachments/assets/f8598926-d682-4baa-a8f0-2b1c99c554bb" />
   </a>
   <b>Weneed</b>
-  <sub><sup>Recommended Platform</sup></sub>
+  <sub><sup>recommends</sup></sub>
 </h1>
