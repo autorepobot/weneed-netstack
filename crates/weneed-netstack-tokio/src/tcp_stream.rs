@@ -289,7 +289,7 @@ impl AsyncRead for NetstackTcpStream {
                 // Return only the old unread charge; arrivals during copy stay behind it in order.
                 let returned = checked_out.transfer_to(&mut inner.receive_memory, reserved - consumed);
                 debug_assert!(returned);
-                incoming.extend(inner.incoming.drain(..));
+                incoming.append(&mut inner.incoming);
                 inner.incoming = incoming;
                 let queue_empty = inner.incoming.is_empty();
                 let budget_backpressured = queue_empty && inner.receive_memory.pressure() == MemoryPressure::Full;
@@ -1614,7 +1614,7 @@ mod tests {
             let retired = Arc::new(Counter::default());
             {
                 let waker = Waker::from(Arc::clone(&retired));
-                let mut abandoned = Box::pin(stream.write(b"b"));
+                let mut abandoned = std::pin::pin!(stream.write(b"b"));
                 assert!(abandoned.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
             }
             if operation == "zero write" {

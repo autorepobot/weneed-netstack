@@ -1,22 +1,19 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::collections::VecDeque;
-use std::collections::hash_map::Values;
-use std::iter::Chain;
-use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::collections::VecDeque;
+use std::collections::hash_map::RandomState;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use bytes::{Bytes, BytesMut};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use super::time_wait::{TimeWaitRecord, TimeWaitReply, TimeWaitTable};
 use crate::budget::{MemoryCharge, MemoryGovernor, MemoryLease, MemoryPressure, NetstackBudgetConfig, reclaim_sparse_map};
 use crate::fingerprint::{IpIdMode, IpTransmitProfile, StackOptions, TcpFingerprintProfile};
 use crate::tcp::{FlowTuple, IpEndpoint, SeqNum, TcpEvent, TcpFlow, TcpFlowError, TcpState, TcpTransmit};
 use crate::tcp::flow::{FlowInit, PassiveListener, ReceivePayloadSource, ShardTimer, SharedTcpFlowProfile};
-use crate::tcp::types::Ipv4FlowTuple;
 use crate::timer::{HierarchicalTimerWheel, TimerId};
 use crate::wire::checksum::{checksum_bytes, checksum_with_pseudo_header, pseudo_header_checksum, transport_checksum};
 use crate::wire::{can_retain_packet_payload, compact_bytes, slice_packet_payload, with_retainable_frame};
@@ -24,6 +21,14 @@ use crate::wire::fragment::{FragmentIngest, FragmentReassembler, FragmentReassem
 use crate::wire::ip::{IpAddress, IpHeader, IpPacket, IpVersion, ipv6_fragmentable_header, ipv6_upper_header, read_array, read_u16, read_u32};
 use crate::wire::transport::{FragmentedUdpParams, IcmpMessage, STANDARD_SLAB_BYTES, TcpFlags, TcpSegment, TcpWrite, UdpDatagram, icmp_send_packet_len, udp_fragment_count, write_fragmented_udp_ip_packets, icmp_send_extra_bytes, write_icmp_with_hop_options, write_ip_tcp_packet_into_slab_with_reserve,
     write_ip_tcp_packet_with_base, join_ip_tcp_packet, write_ip_tcp_prefix_into_slab, write_ip_tcp_prefix_with_base, write_udp_ip_packet_with_checksum_base};
+
+mod flow_table;
+mod queued_event;
+
+#[cfg(test)]
+use flow_table::INLINE_FLOW_LIMIT;
+use flow_table::{FlowTable, FlowTupleSet};
+use queued_event::QueuedEvent;
 
 const RETAINED_WINDOW_WAITERS: usize = 128;
 const RETAINED_TIMER_EVENTS: usize = 128;
@@ -72,7 +77,8 @@ struct RetiredGenerations {
 
 impl RetiredGenerations {
     fn insert(&mut self, tuple: FlowTuple, generation: u64) {
-        self.entries.insert(tuple, generation);
+        // Identical retirement notifications are idempotent and cannot alias FIFO eviction.
+        if self.entries.insert(tuple, generation) == Some(generation) { return; }
         self.order.push_back((tuple, generation));
         while self.entries.len() > MAX_RETIRED_GENERATIONS {
             let Some((oldest_tuple, oldest_generation)) = self.order.pop_front() else { break };
@@ -197,73 +203,6 @@ impl ResetOutput {
     }
 }
 
-// Keep a reset and its exact enqueue range in the existing event slot on 32-bit targets
-// with natural alignment (no #[repr(packed)]).
-#[derive(Clone, Copy)]
-struct QueuedReset {
-    local_address: IpAddress,
-    remote_address: IpAddress,
-    local_port: [u8; 2],
-    remote_port: [u8; 2],
-    generation: [u8; 8],
-    output_start: [u8; 8],
-    output_end: [u8; 8],
-}
-
-impl QueuedReset {
-    fn id(self) -> FlowEvent {
-        let flow = FlowTuple::new(
-            IpEndpoint::new(self.local_address, u16::from_ne_bytes(self.local_port)),
-            IpEndpoint::new(self.remote_address, u16::from_ne_bytes(self.remote_port)),
-        );
-        FlowEvent { flow, generation: u64::from_ne_bytes(self.generation) }
-    }
-
-    fn output(self) -> ResetOutput {
-        ResetOutput {
-            start: u64::from_ne_bytes(self.output_start),
-            end: u64::from_ne_bytes(self.output_end),
-        }
-    }
-}
-
-enum QueuedEvent { Event(ShardEvent), Reset(QueuedReset) }
-
-const _: () = assert!(std::mem::size_of::<QueuedEvent>() == std::mem::size_of::<ShardEvent>());
-
-impl QueuedEvent {
-    fn reset(id: FlowEvent, output: ResetOutput) -> Self {
-        Self::Reset(QueuedReset {
-            local_address: id.flow.local.address,
-            remote_address: id.flow.remote.address,
-            local_port: id.flow.local.port.to_ne_bytes(),
-            remote_port: id.flow.remote.port.to_ne_bytes(),
-            generation: id.generation.to_ne_bytes(),
-            output_start: output.start.to_ne_bytes(),
-            output_end: output.end.to_ne_bytes(),
-        })
-    }
-
-    fn into_parts(self) -> (ShardEvent, Option<ResetOutput>) {
-        match self {
-            Self::Event(event) => (event, None),
-            Self::Reset(reset) => (ShardEvent::Reset(reset.id()), Some(reset.output())),
-        }
-    }
-
-    fn matches(&self, predicate: impl FnOnce(&ShardEvent) -> bool) -> bool {
-        match self {
-            Self::Event(event) => predicate(event),
-            Self::Reset(reset) => predicate(&ShardEvent::Reset(reset.id())),
-        }
-    }
-
-    fn closes_previous(&self, tuple: FlowTuple, current: u64) -> bool {
-        self.matches(|event| matches!(event, ShardEvent::Closed(id) | ShardEvent::Reset(id)
-            if id.flow == tuple && id.generation != current))
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ShardMetricsSnapshot {
     pub packets_rx: u64, pub packets_tx: u64, pub bytes_rx: u64, pub bytes_tx: u64,
@@ -371,225 +310,6 @@ struct DeferredAck {
     acknowledgment: SeqNum,
     window: u16,
     options: StackOptions,
-}
-
-const INLINE_FLOW_LIMIT: usize = 64;
-
-enum FlowTable {
-    Inline(FxHashMap<FlowTuple, TcpFlow>),
-    Boxed(BoxedFlowTable),
-}
-
-#[derive(Default)]
-struct BoxedFlowTable {
-    ipv4: FxHashMap<Ipv4FlowTuple, Box<TcpFlow>>,
-    other: FxHashMap<FlowTuple, Box<TcpFlow>>,
-}
-
-impl BoxedFlowTable {
-    fn len(&self) -> usize { self.ipv4.len() + self.other.len() }
-    fn capacity(&self) -> usize { self.ipv4.capacity() + self.other.capacity() }
-
-    fn get(&self, tuple: &FlowTuple) -> Option<&TcpFlow> {
-        match Ipv4FlowTuple::from_tuple(*tuple) {
-            Some(key) => self.ipv4.get(&key),
-            None => self.other.get(tuple),
-        }.map(Box::as_ref)
-    }
-
-    fn get_mut(&mut self, tuple: &FlowTuple) -> Option<&mut TcpFlow> {
-        match Ipv4FlowTuple::from_tuple(*tuple) {
-            Some(key) => self.ipv4.get_mut(&key),
-            None => self.other.get_mut(tuple),
-        }.map(Box::as_mut)
-    }
-
-    fn insert(&mut self, tuple: FlowTuple, flow: TcpFlow) -> Option<TcpFlow> {
-        let stored = Box::new(flow);
-        match Ipv4FlowTuple::from_tuple(tuple) {
-            Some(key) => self.ipv4.insert(key, stored),
-            None => self.other.insert(tuple, stored),
-        }.map(|old| *old)
-    }
-
-    fn remove(&mut self, tuple: &FlowTuple) -> Option<TcpFlow> {
-        match Ipv4FlowTuple::from_tuple(*tuple) {
-            Some(key) => self.ipv4.remove(&key),
-            None => self.other.remove(tuple),
-        }.map(|flow| *flow)
-    }
-
-    fn shrink_to(&mut self, capacity: usize) {
-        let spare = capacity.saturating_sub(self.len());
-        let ipv4_spare = match (self.ipv4.is_empty(), self.other.is_empty()) {
-            (false, false) => spare / 2,
-            (true, false) => 0,
-            (true, true) if self.ipv4.capacity() < self.other.capacity() => 0,
-            (_, true) => spare,
-        };
-        self.ipv4.shrink_to(self.ipv4.len() + ipv4_spare);
-        self.other.shrink_to(self.other.len() + spare - ipv4_spare);
-    }
-}
-
-impl Default for FlowTable {
-    fn default() -> Self { Self::Inline(FxHashMap::default()) }
-}
-
-enum FlowValues<'a> {
-    Inline(Values<'a, FlowTuple, TcpFlow>),
-    Boxed(Chain<Values<'a, Ipv4FlowTuple, Box<TcpFlow>>, Values<'a, FlowTuple, Box<TcpFlow>>>),
-}
-
-impl<'a> Iterator for FlowValues<'a> {
-    type Item = &'a TcpFlow;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Inline(iter) => iter.next(),
-            Self::Boxed(iter) => iter.next().map(Box::as_ref),
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        match self { Self::Inline(iter) => iter.size_hint(), Self::Boxed(iter) => iter.size_hint() }
-    }
-}
-
-impl FlowTable {
-    fn compact_unowned_tcp_payload(&self, prefix: &[u8], payload: &mut Bytes) {
-        if payload.is_empty() { return; }
-        if parse_oversized_tcp_parts(prefix, payload).is_some_and(|(tuple, sequence)|
-            self.get(&tuple).is_some_and(|flow| flow.holds_payload_slice(sequence, payload)))
-        { return; }
-        *payload = compact_bytes(std::mem::take(payload));
-    }
-
-    fn len(&self) -> usize {
-        match self { Self::Inline(map) => map.len(), Self::Boxed(map) => map.len() }
-    }
-
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    fn capacity(&self) -> usize {
-        match self { Self::Inline(map) => map.capacity(), Self::Boxed(map) => map.capacity() }
-    }
-
-    fn contains_key(&self, tuple: &FlowTuple) -> bool {
-        match self { Self::Inline(map) => map.contains_key(tuple), Self::Boxed(map) => map.get(tuple).is_some() }
-    }
-
-    #[cfg(test)]
-    fn reserve(&mut self, additional: usize) {
-        match self { Self::Inline(map) => map.reserve(additional), Self::Boxed(map) => map.ipv4.reserve(additional) }
-    }
-
-    fn get(&self, tuple: &FlowTuple) -> Option<&TcpFlow> {
-        match self {
-            Self::Inline(map) => map.get(tuple),
-            Self::Boxed(map) => map.get(tuple),
-        }
-    }
-
-    fn get_mut(&mut self, tuple: &FlowTuple) -> Option<&mut TcpFlow> {
-        match self {
-            Self::Inline(map) => map.get_mut(tuple),
-            Self::Boxed(map) => map.get_mut(tuple),
-        }
-    }
-
-    fn insert(&mut self, tuple: FlowTuple, flow: TcpFlow) -> Option<TcpFlow> {
-        debug_assert_eq!(tuple, flow.tuple());
-        match self {
-            Self::Inline(map) if map.len() < INLINE_FLOW_LIMIT => map.insert(tuple, flow),
-            Self::Inline(map) => {
-                let inline = std::mem::take(map);
-                let mut boxed = BoxedFlowTable::default();
-                let ipv4 = inline.keys().filter(|key| Ipv4FlowTuple::from_tuple(**key).is_some()).count()
-                    + usize::from(Ipv4FlowTuple::from_tuple(tuple).is_some());
-                boxed.ipv4.reserve(ipv4);
-                boxed.other.reserve(inline.len() + 1 - ipv4);
-                for (tuple, flow) in inline { boxed.insert(tuple, flow); }
-                let replaced = boxed.insert(tuple, flow);
-                *self = Self::Boxed(boxed);
-                replaced
-            }
-            Self::Boxed(map) => map.insert(tuple, flow),
-        }
-    }
-
-    fn remove(&mut self, tuple: &FlowTuple) -> Option<TcpFlow> {
-        match self {
-            Self::Inline(map) => map.remove(tuple),
-            Self::Boxed(map) => map.remove(tuple),
-        }
-    }
-
-    fn values(&self) -> FlowValues<'_> {
-        match self {
-            Self::Inline(map) => FlowValues::Inline(map.values()),
-            Self::Boxed(map) => FlowValues::Boxed(map.ipv4.values().chain(map.other.values())),
-        }
-    }
-
-    fn for_each_mut(&mut self, mut visit: impl FnMut(&mut TcpFlow)) {
-        match self {
-            Self::Inline(map) => map.values_mut().for_each(visit),
-            Self::Boxed(map) => {
-                map.ipv4.values_mut().map(Box::as_mut).for_each(&mut visit);
-                map.other.values_mut().map(Box::as_mut).for_each(visit);
-            }
-        }
-    }
-
-    fn shrink_to(&mut self, capacity: usize) {
-        match self { Self::Inline(map) => map.shrink_to(capacity), Self::Boxed(map) => map.shrink_to(capacity), }
-    }
-}
-
-#[derive(Default)]
-struct FlowTupleSet {
-    ipv4: FxHashSet<Ipv4FlowTuple>,
-    other: FxHashSet<FlowTuple>,
-}
-
-impl FlowTupleSet {
-    fn len(&self) -> usize { self.ipv4.len() + self.other.len() }
-    fn is_empty(&self) -> bool { self.ipv4.is_empty() && self.other.is_empty() }
-
-    fn insert(&mut self, tuple: FlowTuple) {
-        if let Some(key) = Ipv4FlowTuple::from_tuple(tuple) {
-            self.ipv4.insert(key);
-        } else {
-            self.other.insert(tuple);
-        }
-    }
-
-    fn remove(&mut self, tuple: &FlowTuple) {
-        if let Some(key) = Ipv4FlowTuple::from_tuple(*tuple) {
-            self.ipv4.remove(&key);
-        } else {
-            self.other.remove(tuple);
-        }
-    }
-
-    fn iter(&self) -> impl Iterator<Item = FlowTuple> + '_ {
-        self.ipv4.iter().copied().map(Ipv4FlowTuple::into_tuple).chain(self.other.iter().copied())
-    }
-
-    fn shrink_excess(&mut self, retained: usize) {
-        let target = self.len().max(retained);
-        let (ipv4_capacity, other_capacity) = (self.ipv4.capacity(), self.other.capacity());
-        if ipv4_capacity + other_capacity <= target.saturating_mul(2) { return; }
-
-        let spare = target - self.len();
-        let ipv4_spare = if ipv4_capacity >= other_capacity { spare } else { 0 };
-        self.ipv4.shrink_to(self.ipv4.len() + ipv4_spare);
-        self.other.shrink_to(self.other.len() + spare - ipv4_spare);
-    }
 }
 
 #[allow(
@@ -3518,6 +3238,20 @@ mod tests {
         assert!(footprint.0 <= 128 && footprint.1 <= 128 && footprint.2 <= 128, "retired markers: {footprint:?}");
         let survivors: Vec<_> = retired.order.iter().copied().filter(|(tuple,generation)| retired.get(tuple) == Some(*generation)).collect();
         assert_eq!(survivors, [markers[5], markers[1019]]);
+    }
+
+    #[test]
+    fn retired_generation_duplicate_insert_preserves_a_single_fifo_entry() {
+        let mut retired = RetiredGenerations::default();
+        let tuple = FlowTuple::new(
+            IpEndpoint::new(IpAddress::V4([192, 0, 2, 1]), 12_000),
+            IpEndpoint::new(IpAddress::V4([198, 51, 100, 2]), 443),
+        );
+        retired.insert(tuple, 7);
+        retired.insert(tuple, 7);
+        assert_eq!(retired.get(&tuple), Some(7));
+        assert_eq!(retired.entries.len(), 1);
+        assert_eq!(retired.order.len(), 1, "duplicate retirement must not alias FIFO eviction");
     }
 
     #[test]

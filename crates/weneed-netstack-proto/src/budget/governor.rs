@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
+use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::future::Future;
@@ -169,7 +170,7 @@ struct ReleaseWaiter {
 #[derive(Debug, Default)]
 struct ReleaseWaiters {
     inline: [Option<ReleaseWaiter>; INLINE_RELEASE_WAITERS],
-    overflow: Vec<ReleaseWaiter>,
+    overflow: VecDeque<ReleaseWaiter>,
 }
 
 impl ReleaseWaiters {
@@ -186,7 +187,7 @@ impl ReleaseWaiters {
                 return None;
             }
         }
-        self.overflow.push(ReleaseWaiter { id, waker });
+        self.overflow.push_back(ReleaseWaiter { id, waker });
         None
     }
 
@@ -197,18 +198,17 @@ impl ReleaseWaiters {
         let removed = if slot == Some(0) {
             let removed = self.inline[0].take();
             // As before, the most recent waiter replaces the first slot.
-            self.inline[0] = self.overflow.pop()
+            self.inline[0] = self.overflow.pop_back()
                 .or_else(|| self.inline[1..].iter_mut().rev().find_map(Option::take));
             removed
         } else if let Some(index) = slot {
             let removed = self.inline[index].take();
             self.inline[index..].rotate_left(1);
-            self.inline[INLINE_RELEASE_WAITERS - 1] =
-                (!self.overflow.is_empty()).then(|| self.overflow.remove(0));
+            self.inline[INLINE_RELEASE_WAITERS - 1] = self.overflow.pop_front();
             removed
         } else {
             let index = self.overflow.iter().position(|registered| registered.id == id)?;
-            Some(self.overflow.remove(index))
+            self.overflow.remove(index)
         };
         // A cancelled burst may leave no waiters, so a later refund may never
         // take this vector. Drop sparse overflow storage on the cancellation path.
@@ -1235,7 +1235,7 @@ mod consecutive_waiters_at_wrap {
         let wa=Waker::from(a.clone());
         let wb=Waker::from(b.clone());
         let mut first=Box::pin(pool.wait_for_release());
-        let mut second=Box::pin(pool.wait_for_release());
+        let mut second = std::pin::pin!(pool.wait_for_release());
         assert!(first.as_mut().poll(&mut Context::from_waker(&wa)).is_pending());
         assert!(second.as_mut().poll(&mut Context::from_waker(&wb)).is_pending());
         if cancel_first {drop(first);}
