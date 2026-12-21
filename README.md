@@ -77,5 +77,3 @@ Official support for new platforms in this repository requires the following:\
 5. At least two long-term maintainers per operating system.
    每个操作系统至少应有两名长期维护人员。
 ```
-
-<img width="6895" height="1000" alt="weneed-fedora-redhat" src="https://github.com/user-attachments/assets/a3e735b8-7a1b-43fc-8eb4-1497c18d3f1d" />
