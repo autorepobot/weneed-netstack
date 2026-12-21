@@ -78,4 +78,4 @@ Official support for new platforms in this repository requires the following:\
    每个操作系统至少应有两名长期维护人员。
 ```
 
-<img width="6895" height="1000" alt="weneed-fedora-redhat" src="https://github.com/user-attachments/assets/ed287860-8c1f-4f5f-92b8-0f0d0eb9f8c3" />
+<img width="6895" height="1000" alt="weneed-fedora-redhat" src="https://github.com/user-attachments/assets/a702cebb-7f4f-4bc2-bf29-fc7deaebfc69" />
