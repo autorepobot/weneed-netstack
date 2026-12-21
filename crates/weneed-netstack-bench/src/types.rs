@@ -76,7 +76,7 @@ impl BenchResult {
             hash_ok: observations.len() == config.flows && observations.iter().all(|item| item.hash_ok),
             throughput_mbps: bytes * 8.0 / seconds / 1_000_000.0,
             pps: packets as f64 / seconds,
-            cpu_percent: cpu_ms.and_then(|cpu| (wall_ms > 0.0).then(|| cpu / wall_ms * 100.0)),
+            cpu_percent: cpu_ms.filter(|_| wall_ms > 0.0).map(|cpu| cpu / wall_ms * 100.0),
             wall_ms,
             cpu_ms,
             peak_rss_bytes: stats.peak_rss_bytes,
@@ -202,12 +202,13 @@ pub fn process_stats() -> ProcessStats {
 #[cfg(any(test, target_os = "linux", target_os = "android"))]
 #[allow(clippy::cast_precision_loss)]
 fn proc_cpu_ms(stat: &str, hz: usize) -> Option<f64> {
+    let hz = std::num::NonZeroUsize::new(hz)?;
     // comm (field 2) is enclosed in parentheses and may contain spaces and ')'.
     let (_, suffix) = stat.rsplit_once(')')?;
     let mut after_comm = suffix.split_whitespace();
     let user = after_comm.nth(11)?.parse::<u64>().ok()?;
     let system = after_comm.next()?.parse::<u64>().ok()?;
-    (hz != 0).then(|| (user as f64 + system as f64) * 1000.0 / hz as f64)
+    Some((user as f64 + system as f64) * 1000.0 / hz.get() as f64)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
