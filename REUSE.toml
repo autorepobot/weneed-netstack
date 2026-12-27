@@ -16,6 +16,7 @@ SPDX-License-Identifier = "CC0-1.0"
 path = [
     ".gitignore",
     "LICENSE",
+    "README.md",
     "REUSE.toml",
 ]
 precedence = "aggregate"
