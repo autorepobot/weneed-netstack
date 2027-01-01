@@ -22,6 +22,7 @@ use weneed_netstack_proto::tcp::{FlowTuple, IpEndpoint, TcpFlowError, TcpState};
 use weneed_netstack_proto::wire::compact_bytes;
 use weneed_netstack_proto::wire::ip::{IpAddress, IpVersion};
 use super::credit_reclaim::{CreditPool, WorkerCredit};
+use super::datagram_lifetime::{Deliveries, Submission};
 use super::finish_cleanup;
 use super::device_signals::{self, Registry as DeviceSignalRegistry, Subscription};
 use super::datagram::{
@@ -96,6 +97,7 @@ pub(crate) enum ShardCommand {
     UdpBindTransparent { state: Arc<DatagramState<UdpIngress>>, owner: Arc<RegistrationOwner> },
     UdpUnbindTransparent { state: Arc<DatagramState<UdpIngress>> },
     UdpSend { flow: FlowTuple, payload: Bytes, memory: MemoryCharge },
+    UdpSendRetained { flow: FlowTuple, submission: Submission },
     UdpSendBatch(super::datagram::UdpCommandBatch),
     IcmpBind { local: IpAddress, state: Arc<DatagramState<IcmpIngress>>, owner: Arc<RegistrationOwner> },
     IcmpUnbind { state: Arc<DatagramState<IcmpIngress>> },
@@ -1085,6 +1087,7 @@ struct Worker<D: PacketDevice> {
     peer_close_pending: FxHashSet<FlowTuple>,
     received_datagrams: Vec<Datagram<UdpIngress>>,
     datagram_output_memory: VecDeque<DatagramOutputCharge>,
+    datagram_owners: Deliveries,
     device_datagram_lease: MemoryLease,
     sent_packet_sequence: u64,
     last_device_receive_ms: u64,
@@ -1237,6 +1240,7 @@ impl<D: PacketDevice> Worker<D> {
             pending_writes: FxHashMap::default(), write_retry_flows: Vec::new(), device_write_waiters: DeviceWriteWaiters::new(), budget_retry_start: 0,
             budget_blocked: FxHashSet::default(),
             peer_close_pending: FxHashSet::default(), received_datagrams: Vec::new(),
+            datagram_owners: Deliveries::default(),
             datagram_output_memory: VecDeque::new(), device_datagram_lease: governor.empty_lease(), sent_packet_sequence: 0, last_device_receive_ms: 0, receive_activity: DatagramActivity::Idle,
         }
     }
@@ -1413,7 +1417,12 @@ impl<D: PacketDevice> Worker<D> {
     fn process_commands(&mut self, now: u64, received_at: Instant, context: &mut Context<'_>, command_limit: usize) -> usize {
         let mut handled = 0;
         if let Ok(first) = self.commands.try_recv() {
-            let batch_datagrams = matches!(&first, ShardCommand::UdpSend { .. } | ShardCommand::IcmpSend { .. });
+            let batch_datagrams = matches!(
+                &first,
+                ShardCommand::UdpSend { .. }
+                    | ShardCommand::UdpSendRetained { .. }
+                    | ShardCommand::IcmpSend { .. }
+            );
             self.handle(first, now, received_at);
             handled += 1;
             if !self.running { return handled; }
@@ -1898,15 +1907,18 @@ impl<D: PacketDevice> Worker<D> {
         }
     }
 
-    fn handle(&mut self, command: ShardCommand, now: u64, received_at: Instant) {
-        let stale_command = match &command {
-            ShardCommand::Send { flow, generation, .. } | ShardCommand::Consume { flow, generation }
-            | ShardCommand::Close { flow, generation } | ShardCommand::Detach { flow, generation, .. } => {
-                !self.stream_command_is_current(*flow, *generation)
-            }
+    fn stale_stream_command(&mut self, command: &ShardCommand) -> bool {
+        match command {
+            ShardCommand::Send { flow, generation, .. }
+            | ShardCommand::Consume { flow, generation }
+            | ShardCommand::Close { flow, generation }
+            | ShardCommand::Detach { flow, generation, .. } => !self.stream_command_is_current(*flow, *generation),
             _ => false,
-        };
-        if stale_command {
+        }
+    }
+
+    fn handle(&mut self, command: ShardCommand, now: u64, received_at: Instant) {
+        if self.stale_stream_command(&command) {
             self.process_events(now, received_at, false);
             return;
         }
@@ -1964,9 +1976,10 @@ impl<D: PacketDevice> Worker<D> {
                 }
             }
             ShardCommand::UdpUnbindTransparent { state } => self.handle_unbind_transparent_udp(&state),
-            ShardCommand::UdpSend { flow, payload, mut memory } => {
-                self.refresh_udp_fragment_credit(&mut memory, std::iter::once((flow.local.address, payload.len())));
-                self.shard.send_udp_precharged_with_mtu(flow, &payload, self.datagram_link_mtu, memory);
+            ShardCommand::UdpSend { flow, payload, memory } => self.handle_udp_send(flow, &payload, memory),
+            ShardCommand::UdpSendRetained { flow, submission } => {
+                self.handle_retained_udp(flow, submission);
+                if !self.running { return; }
             }
             ShardCommand::UdpSendBatch(command) => self.handle_udp_batch(command),
             ShardCommand::IcmpBind { local, state, owner } => {
@@ -2050,6 +2063,23 @@ impl<D: PacketDevice> Worker<D> {
         } else if self.udp.get(&endpoint).is_some_and(|current| Arc::ptr_eq(current, state)) {
             self.udp.remove(&endpoint);
         }
+    }
+
+    fn handle_udp_send(&mut self, flow: FlowTuple, payload: &[u8], mut memory: MemoryCharge) {
+        self.refresh_udp_fragment_credit(&mut memory, std::iter::once((flow.local.address, payload.len())));
+        self.shard.send_udp_precharged_with_mtu(flow, payload, self.datagram_link_mtu, memory);
+    }
+
+    fn handle_retained_udp(&mut self, flow: FlowTuple, submission: Submission) {
+        // Submission::new prepays the receipt. A missing charge prevents
+        // the worker from accounting for output and must stop the worker.
+        let Some((payload, memory, delivery)) = submission.split() else {
+            self.running = false;
+            return;
+        };
+        let before = self.shard.outbound_packet_sequence();
+        self.handle_udp_send(flow, &payload, memory);
+        self.datagram_owners.record(delivery, before, self.shard.outbound_packet_sequence());
     }
 
     fn handle_udp_batch(&mut self, command: super::datagram::UdpCommandBatch) {
@@ -2605,6 +2635,7 @@ impl<D: PacketDevice> Worker<D> {
     }
 
     fn release_sent_datagrams_through(&mut self, sent_through: u64) {
+        self.datagram_owners.release_through(sent_through);
         if self.datagram_output_memory.back().is_some_and(|charge| charge.fully_accepted(sent_through)) {
             self.datagram_output_memory.clear();
             self.device_datagram_lease.clear();
@@ -2640,6 +2671,7 @@ impl<D: PacketDevice> Worker<D> {
             self.outgoing_sequences.shrink_to(WORKER_BATCH_SIZE);
         }
         self.command_batch.shrink_to(1);
+        self.datagram_owners.release_idle_storage();
         if self.datagram_output_memory.is_empty() && self.datagram_output_memory.capacity() > 2 * WORKER_BATCH_SIZE {
             self.datagram_output_memory.shrink_to(WORKER_BATCH_SIZE);
         }

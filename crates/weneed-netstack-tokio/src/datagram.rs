@@ -649,6 +649,38 @@ impl NetstackUdpChannel {
         send_udp_datagram(self.send_context(), source, destination, payload)
     }
 
+    /// Keep an upper-layer binding alive through the device's accepted prefix.
+    /// The owner's destructor must not block, panic or call back into this worker.
+    /// This remains queue admission, with no claim of network delivery.
+    ///
+    /// # Errors
+    /// As for `send_from`, including `WouldBlock` if the receipt cannot be charged.
+    #[doc(hidden)]
+    pub fn send_from_retaining(
+        &self,
+        source: IpEndpoint,
+        destination: IpEndpoint,
+        payload: Vec<u8>,
+        owner: Arc<dyn Send + Sync>,
+    ) -> Result<()> {
+        validate_udp_endpoints(source, destination)?;
+        let flow = FlowTuple::new(source, destination);
+        let context = self.send_context();
+        let index = context.routing.live_worker_for_flow(flow, context.workers)?;
+        let frame_bytes = udp_charge_bytes(
+            context.worker_mtus[index].get(),
+            flow,
+            payload.len(),
+            context.fragment_oversized_udp,
+        )?;
+        let submission = super::datagram_lifetime::Submission::new(
+            context.governor, frame_bytes, payload, owner,
+        )?;
+        context.workers[index]
+            .send(ShardCommand::UdpSendRetained { flow, submission })
+            .map_err(|_| Error::from(ErrorKind::BrokenPipe))
+    }
+
     /// Replies to a datagram described by `UdpPacketMeta` using its ingress worker without per-packet `Arc` clones.
     ///
     /// # Errors
@@ -931,16 +963,25 @@ fn enqueue_udp(
     payload: Bytes,
     fragment_oversized: bool,
 ) -> Result<()> {
-    let memory = if fragment_oversized {
-        let required = udp_required_charge_fragmented(flow.local.address, payload.len(), mtu)?;
-        let bytes = required.max(payload.len().saturating_add(std::mem::size_of::<ShardCommand>()));
-        governor.try_charge(bytes).map_err(|_| Error::from(ErrorKind::WouldBlock))?
-    } else {
-        validate_datagram_size(flow.local.address, payload.len(), mtu)?;
-        reserve_datagram_send(governor, payload.len())?
-    };
+    let bytes = udp_charge_bytes(mtu, flow, payload.len(), fragment_oversized)?;
+    let memory = governor.try_charge(bytes).map_err(|_| Error::from(ErrorKind::WouldBlock))?;
     let payload = compact_bytes(payload);
     worker.send(ShardCommand::UdpSend { flow, payload, memory }).map_err(|_| Error::from(ErrorKind::BrokenPipe))
+}
+
+fn udp_charge_bytes(
+    mtu: Option<u16>,
+    flow: FlowTuple,
+    len: usize,
+    fragment_oversized: bool,
+) -> Result<usize> {
+    if fragment_oversized {
+        let required = udp_required_charge_fragmented(flow.local.address, len, mtu)?;
+        Ok(required.max(len.saturating_add(std::mem::size_of::<ShardCommand>())))
+    } else {
+        validate_datagram_size(flow.local.address, len, mtu)?;
+        Ok(datagram_charge_bytes(len))
+    }
 }
 
 const MAX_BATCH_CHUNK_PACKETS: usize = 64;
@@ -1524,9 +1565,12 @@ impl Drop for NetstackIcmpChannel {
 }
 
 fn reserve_datagram_send(governor: &MemoryGovernor, payload_len: usize) -> Result<MemoryCharge> {
+    governor.try_charge(datagram_charge_bytes(payload_len)).map_err(|_| Error::from(ErrorKind::WouldBlock))
+}
+
+fn datagram_charge_bytes(payload_len: usize) -> usize {
     let overhead = std::mem::size_of::<ShardCommand>().max(NetstackShard::DATAGRAM_SEND_OVERHEAD);
-    let bytes = payload_len.saturating_add(overhead);
-    governor.try_charge(bytes).map_err(|_| Error::from(ErrorKind::WouldBlock))
+    payload_len.saturating_add(overhead)
 }
 
 #[cfg(test)]

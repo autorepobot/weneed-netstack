@@ -125,6 +125,7 @@ mod wake_all_tests {
 
 mod credit_reclaim;
 mod datagram;
+mod datagram_lifetime;
 mod device;
 mod device_signals;
 mod ingress;
